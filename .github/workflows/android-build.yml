@@ -1,0 +1,129 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.4.1"
+  GODOT_RELEASE: "4.4.1-stable"
+  EXPORT_PRESET: "Android APK"
+  APK_PATH: "builds/android/echoes_of_the_abyss.apk"
+
+jobs:
+  build-android-apk:
+    name: Export Signed Android APK (Godot 4.4.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java (OpenJDK 21)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & Build Tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35 and Build Tools 34.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "platform-tools"
+
+      - name: Cache Godot 4.4.1 & Android export templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/godot
+            ~/.local/share/godot/export_templates/${{ env.GODOT_VERSION }}.stable
+          key: godot-${{ env.GODOT_RELEASE }}-android-templates-v1
+
+      - name: Download Godot 4.4.1 and matching Android export templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/godot"
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+
+          echo "Downloading Godot ${GODOT_RELEASE}..."
+          curl -fSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          unzip -qo /tmp/godot.zip -d "${{ runner.temp }}/godot"
+          rm /tmp/godot.zip
+
+          echo "Downloading Godot ${GODOT_RELEASE} export templates..."
+          curl -fSL -o /tmp/templates.tpz \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_export_templates.tpz"
+          unzip -qo /tmp/templates.tpz \
+            "templates/android_debug.apk" \
+            "templates/android_release.apk" \
+            "templates/android_source.zip" \
+            "templates/version.txt" \
+            -d /tmp/godot_tpl
+          mv /tmp/godot_tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+          rm -rf /tmp/templates.tpz /tmp/godot_tpl
+
+      - name: Create ephemeral debug keystore & configure Godot Android settings
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          KEYSTORE_PATH="${{ runner.temp }}/debug.keystore"
+          KEYSTORE_PASS="android"
+          KEYSTORE_ALIAS="androiddebugkey"
+
+          # Generate a fresh testing keystore in runner temp (never committed)
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass "$KEYSTORE_PASS" \
+            -alias "$KEYSTORE_ALIAS" \
+            -keypass "$KEYSTORE_PASS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=EchoesOfTheAbyss,C=US"
+
+          cat <<EOF > "$HOME/.config/godot/editor_settings-4.4.tres"
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "${KEYSTORE_PATH}"
+          export/android/debug_keystore_user = "${KEYSTORE_ALIAS}"
+          export/android/debug_keystore_pass = "${KEYSTORE_PASS}"
+          EOF
+
+      - name: Import Godot project
+        run: |
+          GODOT_BIN="${{ runner.temp }}/godot/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          chmod +x "$GODOT_BIN"
+          "$GODOT_BIN" --headless --path . --import
+
+      - name: Run automated QA test suite
+        run: |
+          GODOT_BIN="${{ runner.temp }}/godot/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . res://tests/qa_runner.tscn
+
+      - name: Export signed Android APK
+        run: |
+          mkdir -p builds/android
+          GODOT_BIN="${{ runner.temp }}/godot/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          "$GODOT_BIN" --headless --path . --export-debug "$EXPORT_PRESET" "$APK_PATH"
+
+      - name: Verify APK exists and signature is valid
+        run: |
+          test -s "$APK_PATH"
+          ls -lh "$APK_PATH"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --print-certs "$APK_PATH"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echoes-of-the-abyss-android-apk
+          path: builds/android/echoes_of_the_abyss.apk
+          if-no-files-found: error
+          retention-days: 30
